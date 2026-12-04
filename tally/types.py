@@ -35,6 +35,9 @@ class Circle:
 @dataclass
 class Config:
     monthly_quota: int
+    # club's configured rate for the header, e.g. 1.5M per "2 weeks"
+    period_quota: int = 0
+    period_label: str = "day"
     low_day_threshold: int = 500_000
     expected_fans_style: str = "numbers"
     show_daily_avg: bool = True

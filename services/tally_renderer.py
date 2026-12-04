@@ -15,27 +15,52 @@ from typing import Optional
 from uuid import UUID
 
 from config.database import db
+from models.quota_requirement import QuotaSchedule
+from services.quota_calculator import PERIOD_DAYS
 from tally.render.classic import render
 from tally.types import Circle, Config, MemberReport
 
 logger = logging.getLogger(__name__)
+
+_PERIOD_LABEL = {'daily': 'day', 'weekly': 'week', 'biweekly': '2 weeks'}
+
+
+def month_target(schedule: QuotaSchedule, period_days: int,
+                 month_start: date, month_end: date, join_date: date) -> int:
+    """Fans expected by month end, counted like quota_history.expected_fans
+    (per-day share of the period quota, join day free)."""
+    total = 0.0
+    day = max(join_date, month_start)
+    while day <= month_end:
+        if day != join_date:
+            total += schedule.for_date(day) / period_days
+        day += timedelta(days=1)
+    return round(total)
 
 
 async def generate_tally_image(
     club_id: UUID,
     club_name: str,
     report_date: date,
-    daily_quota: int,
+    quota: int,
+    quota_period: str = 'daily',
     monthly_rank: Optional[int] = None,
 ) -> Path:
     """
     Query quota data for the club on report_date, render a PNG, and return
     the path to the temp file. Caller is responsible for deleting it after use.
+
+    quota is the club's quota for report_date per quota_period (1.5M biweekly
+    means 1.5M per 2 weeks, not per day).
     """
     yesterday = report_date - timedelta(days=1)
     month_start = report_date.replace(day=1)
     days_in_month = monthrange(report_date.year, report_date.month)[1]
-    monthly_quota = daily_quota * days_in_month
+    month_end = month_start.replace(day=days_in_month)
+    period_days = PERIOD_DAYS.get(quota_period, 1)
+    schedule = await QuotaSchedule.load(club_id)
+    monthly_quota = month_target(schedule, period_days, month_start, month_end,
+                                 month_start - timedelta(days=1))
 
     rows, bomb_rows = await asyncio.gather(
         db.fetch(
@@ -84,11 +109,12 @@ async def generate_tally_image(
         days_elapsed    = max(1, (report_date - effective_start).days + 1)
         days_remaining  = days_in_month - (report_date - month_start).days
 
+        target         = month_target(schedule, period_days, month_start, month_end, join_date)
         daily_avg      = total / days_elapsed if days_elapsed else 0.0
-        needed_per_day = max(0.0, (monthly_quota - total) / days_remaining) if days_remaining > 0 else 0.0
+        needed_per_day = max(0.0, (target - total) / days_remaining) if days_remaining > 0 else 0.0
         off_by         = max(0, expected - total)
         on_target      = deficit >= 0
-        quota_complete = total >= monthly_quota
+        quota_complete = total >= target
 
         if quota_complete:
             pill_tier = "done"
@@ -114,7 +140,7 @@ async def generate_tally_image(
             previous_total=previous_total,
             daily_avg=daily_avg,
             expected_so_far=expected,
-            quota_total=monthly_quota,
+            quota_total=target,
             on_target=on_target,
             off_by=off_by,
             needed_per_day=needed_per_day,
@@ -126,7 +152,8 @@ async def generate_tally_image(
         ))
 
     circle = Circle(name=club_name, monthly_rank=monthly_rank)
-    config = Config(monthly_quota=monthly_quota)
+    config = Config(monthly_quota=monthly_quota, period_quota=quota,
+                    period_label=_PERIOD_LABEL.get(quota_period, 'day'))
 
     tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
     tmp.close()

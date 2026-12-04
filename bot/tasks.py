@@ -783,7 +783,8 @@ class BotTasks:
                         try:
                             img_path = await generate_tally_image(
                                 club.club_id, club.club_name, current_date,
-                                daily_quota=effective_quota, monthly_rank=monthly_rank,
+                                quota=effective_quota, quota_period=club.quota_period,
+                                monthly_rank=monthly_rank,
                             )
                             sent = await _send(
                                 report_channel, club.club_name, "the tally image report",
