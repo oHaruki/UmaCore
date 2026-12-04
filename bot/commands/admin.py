@@ -598,7 +598,8 @@ class AdminCommands(commands.Cog):
                 try:
                     img_path = await generate_tally_image(
                         club_obj.club_id, club_obj.club_name, current_date,
-                        daily_quota=effective_quota, monthly_rank=monthly_rank,
+                        quota=effective_quota, quota_period=club_obj.quota_period,
+                        monthly_rank=monthly_rank,
                     )
                     await report_channel.send(file=discord.File(str(img_path), filename="quota_report.png"),
                                               **lead)

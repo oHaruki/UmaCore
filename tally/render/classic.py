@@ -401,11 +401,15 @@ class _Renderer:
         draw.text((name_x, name_y), self.circle.name, font=fonts["title"], fill=theme["title"])
 
         rank_part = f"Rank #{self.circle.monthly_rank}  ·  " if self.circle.monthly_rank else ""
+        if config.period_label != "day" and config.period_quota:
+            rate = f"{_fmt_short(config.period_quota)}/{config.period_label}"
+        else:
+            rate = f"{_fmt_short(self.quota_per_day)}/day"
         sub = (
             f"{self.today.strftime('%B %d, %Y')}  ·  "
             f"{rank_part}"
             f"{len(self.rows)} members  ·  "
-            f"Quota {_fmt_short(config.monthly_quota)}  ({_fmt_short(self.quota_per_day)}/day)"
+            f"Quota {_fmt_short(config.monthly_quota)}  ({rate})"
         )
         sb    = draw.textbbox((name_x, 0), sub, font=fonts["sub"])
         sub_y = logo_btm - (sb[3] - sb[1])
