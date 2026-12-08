@@ -16,13 +16,19 @@ from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger(__name__)
 
+PREFETCH_AHEAD_SEC = 10
+
 
 class ScrapeScheduler:
     """Time-ordered, bounded-concurrency dispatcher for club scrapes."""
 
-    def __init__(self, worker, concurrency: int, max_retries: int, retry_delay: int):
-        # worker: async (club, attempt, is_final) -> "ok" | "stale" | "failed"
+    def __init__(self, worker, concurrency: int, max_retries: int, retry_delay: int,
+                 prefetch=None, prefetch_size: int = 30):
+        # worker: async (club, attempt, is_final, prefetched) -> "ok" | "stale" | "failed"
         self._worker = worker
+        # prefetch: async (clubs) -> {circle_id: prefetched}, one call for many clubs
+        self._prefetch = prefetch
+        self._prefetch_size = max(1, prefetch_size)
         self._heap = []                      # (dispatch_ts, seq, job)
         self._seq = itertools.count()
         self._wakeup = asyncio.Event()
@@ -83,6 +89,10 @@ class ScrapeScheduler:
                         pass
                     continue
 
+                if self._prefetch and "prefetched" not in self._heap[0][2]:
+                    await self._prefetch_due(now)
+                    continue
+
                 _, _, job = heapq.heappop(self._heap)
                 await self._sem.acquire()          # bound parallel club processing
                 asyncio.create_task(self._process(job))
@@ -92,13 +102,29 @@ class ScrapeScheduler:
                 logger.error(f"Scheduler loop error: {e}", exc_info=True)
                 await asyncio.sleep(1)
 
+    async def _prefetch_due(self, now: float) -> None:
+        """Fetch data for the next clubs in line, so they share one request.
+
+        Reaches slightly ahead because stale retries land a few seconds apart.
+        """
+        due = sorted(entry for entry in self._heap
+                     if entry[0] <= now + PREFETCH_AHEAD_SEC and "prefetched" not in entry[2])
+        jobs = [job for _, _, job in due[:self._prefetch_size]]
+        try:
+            data = await self._prefetch([job["club"] for job in jobs])
+        except Exception as e:
+            logger.error(f"Scheduler prefetch failed: {e}", exc_info=True)
+            data = {}
+        for job in jobs:
+            job["prefetched"] = data.get(job["club"].circle_id)
+
     async def _process(self, job: dict) -> None:
         club = job["club"]
         attempt = job["attempt"]
         key = job["key"]
         is_final = attempt >= self._max_retries
         try:
-            status = await self._worker(club, attempt, is_final)
+            status = await self._worker(club, attempt, is_final, job.get("prefetched"))
 
             if status == "stale" and not is_final:
                 delay = self._retry_delay * attempt

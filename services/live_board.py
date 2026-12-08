@@ -17,13 +17,14 @@ a channel. A poll whose figures match the last one edits nothing.
 import json
 import logging
 from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import discord
 
 from models import Club
 from scrapers.umamoe_api_scraper import LiveSnapshot, MemberGain, UmaMoeAPIScraper
-from utils.jst_calendar import competition_day, resolve_live
+from scrapers.umamoe_bulk import Months
+from utils.jst_calendar import SlotTarget, competition_day, resolve_live
 from utils.permissions import (
     post_requirements, missing_channel_permissions, timeout_note,
     describe_channel_access, describe_channel_overwrites, resolution_fingerprint,
@@ -552,6 +553,7 @@ async def refresh(bot, club: Club, *,
                   now_utc: Optional[datetime] = None,
                   outcome: Optional[Dict[str, Any]] = None,
                   skip_unchanged: bool = False,
+                  prefetched: Optional[Months] = None,
                   ) -> Tuple[str, Optional[LiveSnapshot]]:
     """Bring one club's board up to date.
 
@@ -590,14 +592,14 @@ async def refresh(bot, club: Club, *,
     # The tracked board's day has ended. Close it out FIRST and independently of
     # whether the new day has any data yet, so the archived message is a complete
     # record and never sits there claiming to still be updating.
-    if (club.live_board_message_id and club.live_board_day
-            and club.live_board_day != target.jst_day):
-        if not await _close_out(bot, club, outcome=outcome):
+    if _due_to_close(club, target):
+        if not await _close_out(bot, club, outcome=outcome, prefetched=prefetched):
             # Couldn't reach that day's final numbers. Leave the board exactly as
             # it is and retry next cycle rather than abandoning it half-finished.
             return "no_data", None
 
-    snap = await UmaMoeAPIScraper(club.circle_id, now_utc=now_utc).fetch_live()
+    snap = await UmaMoeAPIScraper(club.circle_id, now_utc=now_utc,
+                                  prefetched=prefetched).fetch_live()
     if snap is None:
         return "no_data", None
     _last_snapshot[club.club_id] = snap
@@ -632,8 +634,25 @@ def _midday_utc(jst_day: date) -> datetime:
     return datetime(jst_day.year, jst_day.month, jst_day.day, 3, 0, tzinfo=timezone.utc)
 
 
+def _due_to_close(club: Club, target: SlotTarget) -> bool:
+    """Whether the tracked board belongs to a day that has ended."""
+    return bool(club.live_board_message_id and club.live_board_day
+                and club.live_board_day != target.jst_day)
+
+
+def months_needed(club: Club, now_utc: Optional[datetime] = None) -> Set[Tuple[int, int]]:
+    """The ``(year, month)`` data :func:`refresh` will read, for fetching ahead."""
+    target = resolve_live(now_utc)
+    months = {(target.year, target.month)}
+    if _due_to_close(club, target):
+        closing = resolve_live(_midday_utc(club.live_board_day))
+        months.add((closing.year, closing.month))
+    return months
+
+
 async def _close_out(bot, club: Club, *,
-                     outcome: Optional[Dict[str, Any]] = None) -> bool:
+                     outcome: Optional[Dict[str, Any]] = None,
+                     prefetched: Optional[Months] = None) -> bool:
     """Finalise the tracked board and release it, so the next run opens a new one.
 
     Fetches the closing day's *own* slot rather than reusing the current one: the
@@ -644,7 +663,7 @@ async def _close_out(bot, club: Club, *,
     """
     closing_day = club.live_board_day
     finished = await UmaMoeAPIScraper(
-        club.circle_id, now_utc=_midday_utc(closing_day)
+        club.circle_id, now_utc=_midday_utc(closing_day), prefetched=prefetched
     ).fetch_live()
 
     if finished is None:
