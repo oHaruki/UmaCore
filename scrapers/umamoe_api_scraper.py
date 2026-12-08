@@ -19,6 +19,7 @@ import aiohttp
 from datetime import datetime, date, timezone
 
 from scrapers.base_scraper import BaseScraper, StaleDataError
+from scrapers.umamoe_bulk import Months
 from config.settings import (
     UMAMOE_API_KEY, UMAMOE_USER_AGENT, UMAMOE_SLOT_ERROR_FRACTION,
     UMAMOE_CHECKSUM_TOLERANCE, UMAMOE_CHECKSUM_MIN_ABS,
@@ -150,8 +151,10 @@ class UmaMoeAPIScraper(BaseScraper):
     """Scraper using Uma.moe API for fast data retrieval"""
 
     def __init__(self, circle_id: str, now_utc: Optional[datetime] = None,
-                 priority: int = PRIORITY_BACKGROUND):
+                 priority: int = PRIORITY_BACKGROUND, prefetched: Optional[Months] = None):
         self.circle_id = circle_id
+        # Months already read in bulk. Each is used once, so a retry asks uma.moe again.
+        self._prefetched = dict(prefetched or {})
         # Interactive callers (slash commands, web API) pass
         # PRIORITY_INTERACTIVE so they aren't queued behind a scrape clump.
         self.priority = priority
@@ -169,6 +172,8 @@ class UmaMoeAPIScraper(BaseScraper):
 
     async def _fetch_month(self, session: aiohttp.ClientSession, year: int, month: int) -> Optional[dict]:
         """Fetch API data for a specific year/month. Returns parsed JSON or None on failure."""
+        if (year, month) in self._prefetched:
+            return self._prefetched.pop((year, month))
         params = {"circle_id": self.circle_id, "year": year, "month": month}
         # Gate every outbound request through the shared limiter so the bot stays
         # under the API's per-minute cap no matter how many clubs fire at once.

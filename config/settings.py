@@ -44,6 +44,10 @@ UMAMOE_USER_AGENT = "UmaCore-Bot/1.0"
 UMAMOE_RATE_PER_MIN = int(os.getenv("UMAMOE_RATE_PER_MIN", "100"))   # tokens per minute
 UMAMOE_RATE_BURST = int(os.getenv("UMAMOE_RATE_BURST", "10"))       # bucket capacity (max burst)
 
+# Clubs per bulk request. uma.moe allows 30 with member data; 0 turns bulk off
+# and every club goes back to its own request.
+UMAMOE_BULK_SIZE = min(30, int(os.getenv("UMAMOE_BULK_SIZE", "30")))
+
 # How often each live board is refreshed, in minutes. Uma.moe rewrites an
 # in-progress day's live_points about every 5 min for top-100 circles and less
 # often further down, so polling faster than this buys nothing but calls.
@@ -77,7 +81,7 @@ SCRAPE_ROLLOVER_GRACE_SEC = int(os.getenv("SCRAPE_ROLLOVER_GRACE_SEC", "120"))
 
 # Freshness re-queue: if a club's target day still isn't finalized on fetch,
 # re-queue instead of trusting it or spamming an error. Bounded to avoid storms.
-SCRAPE_MAX_FRESHNESS_RETRIES = int(os.getenv("SCRAPE_MAX_FRESHNESS_RETRIES", "4"))
+SCRAPE_MAX_FRESHNESS_RETRIES = int(os.getenv("SCRAPE_MAX_FRESHNESS_RETRIES", "5"))
 SCRAPE_FRESHNESS_RETRY_DELAY_SEC = int(os.getenv("SCRAPE_FRESHNESS_RETRY_DELAY_SEC", "60"))
 SCRAPE_MAX_CONCURRENCY = int(os.getenv("SCRAPE_MAX_CONCURRENCY", "8"))    # clubs processed in parallel
 

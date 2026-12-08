@@ -22,8 +22,9 @@ NOTE on accuracy: uma.moe scrapes each circle at staggered times, so per-club
 ``monthly_point`` snapshots reflect slightly different moments. Any gap computed
 from them is therefore an estimate, not an exact figure.
 """
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 import logging
+import time
 from datetime import datetime
 
 import aiohttp
@@ -33,6 +34,11 @@ from utils.rate_limiter import umamoe_limiter, PRIORITY_INTERACTIVE
 from utils.api_metrics import track_api_call
 
 logger = logging.getLogger(__name__)
+
+# Clubs reporting together mostly chase the same few milestone ranks. Kept short so
+# a pre-rollover total is never compared with a post-rollover one.
+_RANK_CACHE_SEC = 60
+_rank_cache: Dict[int, Tuple[float, Dict]] = {}
 
 _LIST_URL = "https://uma.moe/api/v4/circles/list"
 _CIRCLE_URL = "https://uma.moe/api/v4/circles"
@@ -60,6 +66,10 @@ async def fetch_entry_at_rank(rank: int) -> Optional[Dict]:
     if not UMAMOE_API_KEY:
         logger.info("UMAMOE_API_KEY not set — skipping leaderboard fetch")
         return None
+
+    cached = _rank_cache.get(rank)
+    if cached and time.monotonic() - cached[0] < _RANK_CACHE_SEC:
+        return cached[1]
 
     params = {
         "page": rank - 1,
@@ -95,6 +105,7 @@ async def fetch_entry_at_rank(rank: int) -> Optional[Dict]:
     if not circles:
         logger.info(f"uma.moe leaderboard returned no entry at rank {rank}")
         return None
+    _rank_cache[rank] = (time.monotonic(), circles[0])
     return circles[0]
 
 

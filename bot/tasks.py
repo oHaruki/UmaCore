@@ -10,9 +10,11 @@ import asyncio
 import os
 import zlib
 from pathlib import Path
+from typing import Dict, List, Optional
 
 from models import Club, Member, ClubRankHistory, QuotaRequirement
-from scrapers import ChronoGenesisScraper, UmaMoeAPIScraper, StaleDataError
+from scrapers import ChronoGenesisScraper, UmaMoeAPIScraper, StaleDataError, umamoe_bulk
+from scrapers.umamoe_bulk import Months
 from services import (
     QuotaCalculator, BombManager, ReportGenerator, NotificationService,
     ScrapeLockManager, ScrapeContext, ScrapeScheduler,
@@ -21,14 +23,14 @@ from services.tally_renderer import generate_tally_image
 from services import embed_style
 from services.quota_calculator import BehindCount
 from utils.timezone_helper import resolve_timezone
-from utils.jst_calendar import ROLLOVER_UTC_HOUR
+from utils.jst_calendar import ROLLOVER_UTC_HOUR, resolve_finalized
 from utils.permissions import (
     post_requirements, missing_channel_permissions, timeout_note,
     describe_channel_access, describe_channel_overwrites,
     resolution_fingerprint,
 )
 from services.backup_service import create_backup, find_pg_dump
-from services.live_board import refresh as refresh_live_board
+from services.live_board import months_needed, refresh as refresh_live_board
 from services.health_monitor import health
 from services import channel_names
 from services import recruiting
@@ -37,6 +39,7 @@ from config.settings import (
     SCRAPE_FRESHNESS_RETRY_DELAY_SEC, SCRAPE_MAX_CONCURRENCY,
     DATABASE_URL, DB_BACKUP_ENABLED, DB_BACKUP_DIR, DB_BACKUP_KEEP,
     DB_BACKUP_UTC_TIME, DB_BACKUP_TIMEOUT_SEC, LIVE_BOARD_REFRESH_MIN,
+    UMAMOE_BULK_SIZE,
 )
 
 logger = logging.getLogger(__name__)
@@ -156,6 +159,8 @@ class BotTasks:
             concurrency=SCRAPE_MAX_CONCURRENCY,
             max_retries=SCRAPE_MAX_FRESHNESS_RETRIES,
             retry_delay=SCRAPE_FRESHNESS_RETRY_DELAY_SEC,
+            prefetch=self._prefetch_scrapes,
+            prefetch_size=UMAMOE_BULK_SIZE,
         )
 
         logger.info("Multi-club tasks configured - time-ordered scheduler, tick every minute")
@@ -265,9 +270,8 @@ class BotTasks:
     async def live_board_tick(self):
         """Refresh live boards and tracking channel names, spread across the cycle.
 
-        Each club gets a stable slot minute derived from its id, so 200 clubs
-        become ~20 API calls a minute instead of a 200-call burst that would
-        saturate the shared limiter and stall interactive commands behind it.
+        Each club gets a stable slot minute derived from its id, so the Discord
+        edits come in small groups and each minute's clubs share one bulk request.
         The spread also matches reality: uma.moe's live batch reaches
         lower-ranked circles several minutes after the top ones.
 
@@ -298,11 +302,15 @@ class BotTasks:
 
         slot = now_utc.minute % LIVE_BOARD_REFRESH_MIN
         due = [c for c in merged.values() if self._live_slot_minute(c) == slot]
+        prefetched = await umamoe_bulk.prefetch(
+            (c.circle_id, year, month) for c in due for year, month in months_needed(c, now_utc)
+        )
         for club in due:
             try:
                 await self._live_slot(club, now_utc,
                                       board=club.club_id in wants_board,
-                                      names=club.club_id in wants_names)
+                                      names=club.club_id in wants_names,
+                                      prefetched=prefetched.get(club.circle_id))
             except Exception as e:
                 # One club's slot must never take down the others.
                 logger.error(
@@ -310,7 +318,8 @@ class BotTasks:
                 )
 
     async def _live_slot(self, club: Club, now_utc: datetime, *,
-                         board: bool, names: bool) -> None:
+                         board: bool, names: bool,
+                         prefetched: Optional[Months] = None) -> None:
         """Run one club's slot: refresh its board and/or its channel names.
 
         The snapshot is fetched once and used for both. When the club has no
@@ -318,9 +327,10 @@ class BotTasks:
         """
         if board:
             _, snap = await refresh_live_board(self.bot, club, now_utc=now_utc,
-                                               skip_unchanged=True)
+                                               skip_unchanged=True, prefetched=prefetched)
         else:
-            snap = await UmaMoeAPIScraper(club.circle_id, now_utc=now_utc).fetch_live()
+            snap = await UmaMoeAPIScraper(club.circle_id, now_utc=now_utc,
+                                          prefetched=prefetched).fetch_live()
 
         if not names or snap is None:
             return
@@ -452,11 +462,21 @@ class BotTasks:
             return target_utc, False
         return fresh_at, True
 
-    async def _scheduled_worker(self, club: Club, attempt: int, is_final: bool) -> str:
-        """Adapter the scheduler calls. Returns 'ok' | 'stale' | 'failed'."""
-        return await self.daily_check_for_club(club, attempt=attempt, is_final=is_final)
+    async def _prefetch_scrapes(self, clubs: List[Club]) -> Dict[str, Months]:
+        """Bulk-read the month these clubs' daily checks are about to need."""
+        if not USE_UMAMOE_API:
+            return {}
+        target = resolve_finalized()
+        return await umamoe_bulk.prefetch((c.circle_id, target.year, target.month) for c in clubs)
 
-    async def daily_check_for_club(self, club: Club, attempt: int = 1, is_final: bool = True) -> str:
+    async def _scheduled_worker(self, club: Club, attempt: int, is_final: bool,
+                                prefetched: Optional[Months] = None) -> str:
+        """Adapter the scheduler calls. Returns 'ok' | 'stale' | 'failed'."""
+        return await self.daily_check_for_club(club, attempt=attempt, is_final=is_final,
+                                               prefetched=prefetched)
+
+    async def daily_check_for_club(self, club: Club, attempt: int = 1, is_final: bool = True,
+                                   prefetched: Optional[Months] = None) -> str:
         """Daily quota check and report generation for a specific club"""
         logger.info("=" * 80)
         logger.info(f"Starting daily check for {club.club_name}")
@@ -519,7 +539,7 @@ class BotTasks:
                                     "the invalid-circle-ID notice", embed=error_embed)
                         return "failed"
 
-                    scraper = UmaMoeAPIScraper(club.circle_id)
+                    scraper = UmaMoeAPIScraper(club.circle_id, prefetched=prefetched)
                     logger.info(f"Using Uma.moe API scraper for {club.club_name} (circle_id: {club.circle_id})")
                 else:
                     scraper = ChronoGenesisScraper(club.scrape_url)
@@ -638,7 +658,14 @@ class BotTasks:
                         # this optional enrichment break the daily report.
                         try:
                             from services.promotion_calculator import compute_promotion
-                            promo = await compute_promotion(club)
+                            # Our own standing is in the scrape already, unless it read
+                            # last month while the leaderboard has moved on.
+                            standing = {}
+                            today = datetime.now()
+                            if scraper.get_fetched_period() == (today.year, today.month):
+                                standing = {'current_rank': monthly_rank,
+                                            'our_fans': scraper.get_meta().monthly_point}
+                            promo = await compute_promotion(club, **standing)
                             if promo and not promo.already_reached and promo.fans_needed:
                                 rank_data['promotion'] = {
                                     'target_rank': promo.target_rank,
