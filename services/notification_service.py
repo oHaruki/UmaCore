@@ -39,6 +39,11 @@ class NotificationService:
                 continue
             
             try:
+                # A trigger of 0 days also bombs members who are on quota
+                latest_history = await QuotaHistory.get_latest_for_member(member.member_id)
+                if latest_history is None or latest_history.deficit_surplus >= 0:
+                    continue
+
                 user = await self.bot.fetch_user(user_link.discord_user_id)
                 
                 embed = discord.Embed(
@@ -48,27 +53,28 @@ class NotificationService:
                     timestamp=discord.utils.utcnow()
                 )
                 
-                latest_history = await QuotaHistory.get_latest_for_member(member.member_id)
-                if latest_history:
-                    deficit = abs(latest_history.deficit_surplus)
-                    embed.add_field(
-                        name="⚠️ Current Status",
-                        value=f"**Deficit:** -{deficit:,} fans\n"
-                              f"**Days Behind:** {behind.describe(behind.of(latest_history))}",
-                        inline=False
-                    )
-                
+                deficit = abs(latest_history.deficit_surplus)
                 embed.add_field(
-                    name="⏰ Countdown",
-                    value=f"**{bomb.days_remaining} days** to get back on track or face removal from the club.",
+                    name="⚠️ Current Status",
+                    value=f"**Deficit:** -{deficit:,} fans\n"
+                          f"**Days Behind:** {behind.describe(behind.of(latest_history))}",
                     inline=False
                 )
                 
-                extra_per_day = -(-deficit // bomb.days_remaining)  # ceiling division
+                if bomb.days_remaining > 0:
+                    extra_per_day = -(-deficit // bomb.days_remaining)  # ceiling division
+                    countdown = f"**{bomb.days_remaining} days** to get back on track or face removal from the club."
+                    advice = (f"Earn ~**{extra_per_day:,} extra fans/day** on top of your quota "
+                              f"over the next {bomb.days_remaining} days to deactivate the bomb!")
+                else:
+                    # The club set its bomb countdown to 0 days
+                    countdown = "**0 days** left. You can be removed from the club at any time."
+                    advice = "Catch up as soon as you can to deactivate the bomb!"
+
+                embed.add_field(name="⏰ Countdown", value=countdown, inline=False)
                 embed.add_field(
                     name="💡 What to do",
-                    value=f"You need **{deficit:,} more fans** to catch up.\n"
-                          f"Earn ~**{extra_per_day:,} extra fans/day** on top of your quota over the next {bomb.days_remaining} days to deactivate the bomb!",
+                    value=f"You need **{deficit:,} more fans** to catch up.\n{advice}",
                     inline=False
                 )
                 
