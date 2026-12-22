@@ -1,6 +1,6 @@
 # Runtime image only: compose.yml bind-mounts the checkout at /app, so bot.log,
 # backups/ and the tally portrait cache stay in the checkout on the host.
-FROM python:3.10-slim-bookworm
+FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
 # chromium + chromedriver: ChronoGenesis fallback scraper and plotly/kaleido charts.
 # postgresql-client-14: pg_dump for the built-in DB backups, same major as the server.
