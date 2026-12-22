@@ -1070,3 +1070,68 @@ class TestAnchoredBiweek:
         assert not mismatches, mismatches[:10]
         assert "Biweek Oct 04 – Oct 17 (day 14 of 14)" in headers[date(2026, 10, 17)]
         assert "Biweek Nov 29 – Dec 12 (day 5 of 14)" in headers[date(2026, 12, 3)]
+
+
+class TestMissedDays:
+    """A day uma.moe was too late for is filled by the next scrape."""
+
+    @staticmethod
+    async def _scrape(club, backend, day, fill=True):
+        from services.backfill import fill_gaps
+        from services.quota_calculator import QuotaCalculator
+        from tests.test_month_simulation import make_scraper
+        scraper = make_scraper(backend, datetime(day.year, day.month, day.day, 17, tzinfo=UTC))
+        parsed = await scraper.scrape()
+        data_date = scraper.get_data_date()
+        added = await fill_gaps(club, parsed, data_date) if fill else 0
+        await QuotaCalculator().process_scraped_data(
+            club.club_id, parsed, data_date, scraper.get_current_day())
+        return added
+
+    def test_hole_matches_a_club_that_never_missed(self, prepared_db):
+        async def go(db):
+            from tests.fake_umamoe import FakeMember, FakeUmaMoe
+            backend = FakeUmaMoe(members=[
+                FakeMember(3001, "Behind", 800_000_000, 100_000, joined=date(2026, 9, 1)),
+                FakeMember(3002, "Fine", 700_000_000, 9_000_000, joined=date(2026, 9, 1)),
+            ], sim_start=date(2026, 9, 1))
+            whole, holed = await _make_club("Whole"), await _make_club("Holed")
+            added = {}
+            for n in range(5, 12):
+                day = date(2026, 10, n)
+                await self._scrape(whole, backend, day)
+                if n != 8:
+                    added[n] = await self._scrape(holed, backend, day)
+
+            async def rows(c):
+                return [tuple(r) for r in await db.fetch(
+                    "SELECT m.trainer_name, q.date, q.cumulative_fans, q.expected_fans, "
+                    "q.deficit_surplus, q.days_behind FROM quota_history q "
+                    "JOIN members m USING (member_id) WHERE q.club_id = $1 ORDER BY 1, 2",
+                    c.club_id)]
+            return added, await rows(whole), await rows(holed)
+
+        added, whole, holed = run_db(prepared_db, go)
+        assert added == {5: 0, 6: 0, 7: 0, 9: 2, 10: 0, 11: 0}
+        assert len(whole) == 14
+        assert holed == whole
+
+
+class TestUnfinishedReports:
+    def test_claim_is_pending_until_finished(self, prepared_db):
+        async def go(db):
+            from models import Club
+            club = await _make_club("Pending")
+            since = datetime.now(UTC) - timedelta(minutes=5)
+
+            async def pending():
+                return [c.club_id for c in await Club.get_unfinished_reports(since)]
+            before = await pending()
+            assert await Club.claim_report_day(club.club_id, date(2026, 10, 5))
+            claimed = await pending()
+            await Club.finish_report(club.club_id)
+            done = await pending()
+            again = await Club.claim_report_day(club.club_id, date(2026, 10, 5))
+            return club.club_id, before, claimed, done, again
+        cid, before, claimed, done, again = run_db(prepared_db, go)
+        assert (before, claimed, done, again) == ([], [cid], [], False)

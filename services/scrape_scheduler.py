@@ -13,22 +13,27 @@ import heapq
 import itertools
 import logging
 from datetime import datetime, timezone, timedelta
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 PREFETCH_AHEAD_SEC = 10
+MAX_RETRY_DELAY_SEC = 600
 
 
 class ScrapeScheduler:
     """Time-ordered, bounded-concurrency dispatcher for club scrapes."""
 
     def __init__(self, worker, concurrency: int, max_retries: int, retry_delay: int,
-                 prefetch=None, prefetch_size: int = 30):
+                 prefetch=None, prefetch_size: int = 30, deadline=None):
         # worker: async (club, attempt, is_final, prefetched) -> "ok" | "stale" | "failed"
         self._worker = worker
         # prefetch: async (clubs) -> {circle_id: prefetched}, one call for many clubs
         self._prefetch = prefetch
         self._prefetch_size = max(1, prefetch_size)
+        # deadline: (dispatch_dt) -> datetime to keep retrying until. Without it,
+        # max_retries is the limit.
+        self._deadline = deadline
         self._heap = []                      # (dispatch_ts, seq, job)
         self._seq = itertools.count()
         self._wakeup = asyncio.Event()
@@ -62,11 +67,24 @@ class ScrapeScheduler:
             logger.debug(f"Scheduler: {club.club_name} already active, skip enqueue")
             return
         self._active.add(key)
-        self._push(club, dispatch_dt, attempt, key)
+        deadline = self._deadline(dispatch_dt).timestamp() if self._deadline else None
+        self._push(club, dispatch_dt, attempt, key, deadline)
         logger.info(f"📥 Queued {club.club_name} (attempt {attempt}) for {dispatch_dt.isoformat()}")
 
-    def _push(self, club, dispatch_dt: datetime, attempt: int, key: str) -> None:
-        job = {"club": club, "attempt": attempt, "key": key}
+    def cancel(self, club_id) -> bool:
+        """Drop a club that is waiting in the queue. One already running is left alone."""
+        key = str(club_id)
+        keep = [entry for entry in self._heap if entry[2]["key"] != key]
+        if len(keep) == len(self._heap):
+            return False
+        self._heap[:] = keep
+        heapq.heapify(self._heap)
+        self._active.discard(key)
+        return True
+
+    def _push(self, club, dispatch_dt: datetime, attempt: int, key: str,
+              deadline: Optional[float] = None) -> None:
+        job = {"club": club, "attempt": attempt, "key": key, "deadline": deadline}
         heapq.heappush(self._heap, (dispatch_dt.timestamp(), next(self._seq), job))
         self._wakeup.set()
 
@@ -122,18 +140,22 @@ class ScrapeScheduler:
         club = job["club"]
         attempt = job["attempt"]
         key = job["key"]
-        is_final = attempt >= self._max_retries
+        deadline = job["deadline"]
+        delay = min(self._retry_delay * attempt, MAX_RETRY_DELAY_SEC)
+        if deadline is None:
+            is_final = attempt >= self._max_retries
+        else:
+            is_final = datetime.now(timezone.utc).timestamp() + delay >= deadline
         try:
             status = await self._worker(club, attempt, is_final, job.get("prefetched"))
 
             if status == "stale" and not is_final:
-                delay = self._retry_delay * attempt
                 next_dt = datetime.now(timezone.utc) + timedelta(seconds=delay)
                 logger.warning(
                     f"♻️ {club.club_name} data still rolling out — re-queueing "
-                    f"attempt {attempt + 1}/{self._max_retries} in {delay}s"
+                    f"attempt {attempt + 1} in {delay}s"
                 )
-                self._push(club, next_dt, attempt + 1, key)  # keep key active across retries
+                self._push(club, next_dt, attempt + 1, key, deadline)  # keep key active across retries
             else:
                 self._active.discard(key)
         except Exception as e:

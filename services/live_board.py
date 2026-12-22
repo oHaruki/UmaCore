@@ -24,6 +24,7 @@ import discord
 from models import Club
 from scrapers.umamoe_api_scraper import LiveSnapshot, MemberGain, UmaMoeAPIScraper
 from scrapers.umamoe_bulk import Months
+from utils.log_throttle import should_log
 from utils.jst_calendar import SlotTarget, competition_day, resolve_live
 from utils.permissions import (
     post_requirements, missing_channel_permissions, timeout_note,
@@ -398,7 +399,7 @@ def build_embed(club: Club, snap: LiveSnapshot, *, closed: bool = False) -> disc
 
 async def _resolve_channel(bot, club: Club) -> Optional[discord.abc.Messageable]:
     channel = bot.get_channel(club.live_board_channel_id)
-    if channel is None:
+    if channel is None and should_log("live_channel", club.club_id, club.live_board_channel_id):
         logger.warning(
             f"Live board channel {club.live_board_channel_id} not found for "
             f"{club.club_name} — leaving it configured in case it is a cache miss"
@@ -433,6 +434,10 @@ def _refused(channel, club: Club, action: str,
     if outcome is not None:
         outcome.update(status="forbidden", code=e.code, detail=e.text,
                        missing=lacking, timeout=timed_out, channel=channel)
+
+    if not should_log("live_refused", club.club_id, club.live_board_channel_id,
+                      action, tuple(lacking or ()), bool(timed_out)):
+        return
 
     where = f"{club.club_name} in channel {club.live_board_channel_id}"
 

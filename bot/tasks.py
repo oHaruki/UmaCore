@@ -34,12 +34,14 @@ from services.live_board import months_needed, refresh as refresh_live_board
 from services.health_monitor import health
 from services import channel_names
 from services import recruiting
+from services import club_notices
+from services.backfill import fill_gaps
 from config.settings import (
     USE_UMAMOE_API, SCRAPE_ROLLOVER_GRACE_SEC, SCRAPE_MAX_FRESHNESS_RETRIES,
     SCRAPE_FRESHNESS_RETRY_DELAY_SEC, SCRAPE_MAX_CONCURRENCY,
     DATABASE_URL, DB_BACKUP_ENABLED, DB_BACKUP_DIR, DB_BACKUP_KEEP,
     DB_BACKUP_UTC_TIME, DB_BACKUP_TIMEOUT_SEC, LIVE_BOARD_REFRESH_MIN,
-    UMAMOE_BULK_SIZE,
+    UMAMOE_BULK_SIZE, SCRAPE_STALE_RETRY_HOURS, SCRAPE_DORMANT_DAYS,
 )
 
 logger = logging.getLogger(__name__)
@@ -161,6 +163,7 @@ class BotTasks:
             retry_delay=SCRAPE_FRESHNESS_RETRY_DELAY_SEC,
             prefetch=self._prefetch_scrapes,
             prefetch_size=UMAMOE_BULK_SIZE,
+            deadline=self._retry_deadline,
         )
 
         logger.info("Multi-club tasks configured - time-ordered scheduler, tick every minute")
@@ -326,8 +329,13 @@ class BotTasks:
         board, the fetch happens here instead — same call, no message.
         """
         if board:
-            _, snap = await refresh_live_board(self.bot, club, now_utc=now_utc,
-                                               skip_unchanged=True, prefetched=prefetched)
+            outcome: dict = {}
+            status, snap = await refresh_live_board(self.bot, club, now_utc=now_utc,
+                                                    skip_unchanged=True, prefetched=prefetched,
+                                                    outcome=outcome)
+            if status == "failed":
+                await club_notices.warn_once(self.bot, club, club_notices.LIVE_BOARD,
+                                             club.live_board_channel_id, outcome)
         else:
             snap = await UmaMoeAPIScraper(club.circle_id, now_utc=now_utc,
                                           prefetched=prefetched).fetch_live()
@@ -338,9 +346,13 @@ class BotTasks:
         # Best-effort and deliberately last: a rename that fails must not affect
         # the board, which is the surface people actually read.
         try:
-            await channel_names.apply_for_club(
+            result = await channel_names.apply_for_club(
                 self.bot, club, channel_names.context_from_live(club, snap)
             )
+            for channel_id, outcome in result["per_channel"].items():
+                if outcome["status"] in ("forbidden", "not_cached"):
+                    await club_notices.warn_once(self.bot, club, club_notices.CHANNEL_NAME,
+                                                 channel_id, outcome)
         except Exception as e:
             logger.error(
                 f"live_board_tick: channel names failed for {club.club_name}: {e}",
@@ -462,6 +474,33 @@ class BotTasks:
             return target_utc, False
         return fresh_at, True
 
+    @staticmethod
+    def _last_day_close(now_utc: datetime) -> datetime:
+        close = now_utc.replace(hour=ROLLOVER_UTC_HOUR, minute=0, second=0, microsecond=0)
+        return close if close <= now_utc else close - timedelta(days=1)
+
+    @classmethod
+    def _retry_deadline(cls, dispatch_dt: datetime) -> datetime:
+        """How long a club waiting on uma.moe is retried.
+
+        Never past the next day close: from then on a scrape reads another day.
+        """
+        return min(dispatch_dt + timedelta(hours=SCRAPE_STALE_RETRY_HOURS),
+                   cls._last_day_close(dispatch_dt) + timedelta(days=1))
+
+    async def _resume_unfinished(self) -> None:
+        """Queue reports again that were claimed before a restart but never ran."""
+        now_utc = datetime.now(timezone.utc)
+        try:
+            clubs = await Club.get_unfinished_reports(self._last_day_close(now_utc))
+        except Exception as e:
+            logger.error(f"Couldn't load unfinished reports: {e}", exc_info=True)
+            return
+        for club in clubs:
+            self.scheduler.enqueue(club, now_utc)
+        if clubs:
+            logger.info(f"Picked up {len(clubs)} report(s) the restart interrupted")
+
     async def _prefetch_scrapes(self, clubs: List[Club]) -> Dict[str, Months]:
         """Bulk-read the month these clubs' daily checks are about to need."""
         if not USE_UMAMOE_API:
@@ -472,8 +511,16 @@ class BotTasks:
     async def _scheduled_worker(self, club: Club, attempt: int, is_final: bool,
                                 prefetched: Optional[Months] = None) -> str:
         """Adapter the scheduler calls. Returns 'ok' | 'stale' | 'failed'."""
-        return await self.daily_check_for_club(club, attempt=attempt, is_final=is_final,
-                                               prefetched=prefetched)
+        if attempt > 1:
+            # retries can run hours later, so use the club's settings as they are now
+            club = await Club.get_by_id(club.club_id)
+            if club is None or not club.is_active:
+                return "ok"
+        status = await self.daily_check_for_club(club, attempt=attempt, is_final=is_final,
+                                                 prefetched=prefetched)
+        if status != "stale" or is_final:
+            await Club.finish_report(club.club_id)
+        return status
 
     async def daily_check_for_club(self, club: Club, attempt: int = 1, is_final: bool = True,
                                    prefetched: Optional[Months] = None) -> str:
@@ -578,9 +625,12 @@ class BotTasks:
 
                 # STEP 2b: Data still rolling out — hand back to the scheduler to re-queue
                 if stale and not scraped_data:
-                    if is_final:
+                    last_write = getattr(last_error, 'last_write', None)
+                    dormant = last_write is not None and (
+                        datetime.now(timezone.utc) - last_write > timedelta(days=SCRAPE_DORMANT_DAYS))
+                    if is_final or (dormant and attempt >= SCRAPE_MAX_FRESHNESS_RETRIES):
                         logger.error(
-                            f"{club.club_name}: data still not fresh after {SCRAPE_MAX_FRESHNESS_RETRIES} "
+                            f"{club.club_name}: data still not fresh after {attempt} "
                             f"scheduler attempts — giving up for today."
                         )
                         error_embed = self.report_generator.create_error_report(
@@ -592,6 +642,7 @@ class BotTasks:
                         )
                         await _send(report_channel, club.club_name,
                                     "the data-not-ready notice", embed=error_embed)
+                        return "failed"
                     return "stale"
 
                 # STEP 3: Handle scraping failure
@@ -691,6 +742,13 @@ class BotTasks:
                             f"Channel name update failed for {club.club_name}: {e}"
                         )
 
+                # Days missed earlier this month, before today's so streaks count them
+                if isinstance(scraper, UmaMoeAPIScraper):
+                    try:
+                        await fill_gaps(club, scraped_data, current_date)
+                    except Exception as e:
+                        logger.warning(f"Couldn't fill missed days for {club.club_name}: {e}")
+
                 # STEP 4: Process the scraped data
                 try:
                     logger.info(f"⚙️ Processing scraped data for {club.club_name}...")
@@ -699,6 +757,8 @@ class BotTasks:
                         quota_period=club.quota_period
                     )
                     logger.info(f"✅ Data processed for {club.club_name}: {updated_members} members updated, {new_members} new members")
+                    # saved: from here a restart must not run it again (bombs, DMs, posts)
+                    await Club.finish_report(club.club_id)
 
                 except Exception as e:
                     logger.error(f"❌ Error processing scraped data for {club.club_name}: {e}", exc_info=True)
@@ -932,4 +992,5 @@ class BotTasks:
     async def before_scrape_tick(self):
         """Wait for bot to be ready before starting tasks"""
         await self.bot.wait_until_ready()
+        await self._resume_unfinished()
         logger.info("Bot ready, per-minute scrape tick starting")

@@ -34,6 +34,7 @@ import discord
 from models import ChannelName, Club
 from scrapers.umamoe_api_scraper import CircleMeta, LiveSnapshot
 from services.promotion_calculator import grade_for_rank
+from utils.log_throttle import should_log
 from utils.permissions import (
     can_use_channel, describe_channel_access, describe_channel_overwrites,
     missing_channel_permissions, timeout_note, resolution_fingerprint,
@@ -389,10 +390,11 @@ async def apply_for_club(bot, club: Club, ctx: NameContext, *,
 
             channel = bot.get_channel(row.channel_id)
             if channel is None:
-                logger.warning(
-                    f"channel_names: channel {row.channel_id} not found for "
-                    f"{club.club_name} — leaving it configured in case it is a cache miss"
-                )
+                if should_log("name_channel", club.club_id, row.channel_id):
+                    logger.warning(
+                        f"channel_names: channel {row.channel_id} not found for "
+                        f"{club.club_name} — leaving it configured in case it is a cache miss"
+                    )
                 result["failed"] += 1
                 record(row.channel_id, "not_cached")
                 continue
@@ -420,8 +422,13 @@ async def apply_for_club(bot, club: Club, ctx: NameContext, *,
             lacking = missing_channel_permissions(channel, me, *needs)
             timed_out = timeout_note(me)
             note = None
+            loud = should_log("name_refused", club.club_id, row.channel_id,
+                              tuple(lacking or ()), bool(timed_out))
 
-            if timed_out:
+            if (timed_out or lacking) and not loud:
+                pass
+
+            elif timed_out:
                 logger.error(
                     f"channel_names: can't rename #{row.channel_id} for "
                     f"{club.club_name} — the bot is timed out in this server, which "

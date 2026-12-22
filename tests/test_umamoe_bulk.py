@@ -348,8 +348,10 @@ class TestTasks:
             report_channel_id=1, alert_channel_id=None, is_circle_id_valid=lambda: True,
             live_board_message_id=None, live_board_day=None)
 
-    def test_daily_check(self, tasks):
+    def test_daily_check(self, tasks, monkeypatch):
         from utils.jst_calendar import resolve_finalized
+        async def finished(_id): pass
+        monkeypatch.setattr(tasks.mod.Club, "finish_report", finished)
         club, t = self._club("11"), resolve_finalized()
         data = asyncio.run(tasks.bot._prefetch_scrapes([club]))
         assert tasks.asked == [("11", t.year, t.month)]

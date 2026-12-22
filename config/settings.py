@@ -80,7 +80,11 @@ UMAMOE_CHECKSUM_MIN_ABS = int(os.getenv("UMAMOE_CHECKSUM_MIN_ABS", "25000000"))
 SCRAPE_ROLLOVER_GRACE_SEC = int(os.getenv("SCRAPE_ROLLOVER_GRACE_SEC", "120"))
 
 # Freshness re-queue: if a club's target day still isn't finalized on fetch,
-# re-queue instead of trusting it or spamming an error. Bounded to avoid storms.
+# re-queue instead of trusting it or spamming an error. A circle uma.moe is still
+# tracking is retried for SCRAPE_STALE_RETRY_HOURS; one it hasn't written for
+# SCRAPE_DORMANT_DAYS only gets SCRAPE_MAX_FRESHNESS_RETRIES tries.
+SCRAPE_STALE_RETRY_HOURS = float(os.getenv("SCRAPE_STALE_RETRY_HOURS", "6"))
+SCRAPE_DORMANT_DAYS = int(os.getenv("SCRAPE_DORMANT_DAYS", "3"))
 SCRAPE_MAX_FRESHNESS_RETRIES = int(os.getenv("SCRAPE_MAX_FRESHNESS_RETRIES", "5"))
 SCRAPE_FRESHNESS_RETRY_DELAY_SEC = int(os.getenv("SCRAPE_FRESHNESS_RETRY_DELAY_SEC", "60"))
 SCRAPE_MAX_CONCURRENCY = int(os.getenv("SCRAPE_MAX_CONCURRENCY", "8"))    # clubs processed in parallel
