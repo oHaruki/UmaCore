@@ -3,7 +3,7 @@ Base scraper abstract class
 """
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional
-from datetime import date
+from datetime import date, datetime
 import logging
 
 logger = logging.getLogger(__name__)
@@ -16,7 +16,13 @@ class StaleDataError(Exception):
     finished rolling out today's update for this circle. The scheduler treats
     this as a signal to re-queue the club later rather than retry immediately
     or surface an error to users.
+
+    ``last_write`` is when uma.moe last touched the circle, if known.
     """
+
+    def __init__(self, message: str = "", last_write: Optional[datetime] = None):
+        super().__init__(message)
+        self.last_write = last_write
 
 
 class BaseScraper(ABC):

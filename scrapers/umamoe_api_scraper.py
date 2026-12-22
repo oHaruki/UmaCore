@@ -363,7 +363,8 @@ class UmaMoeAPIScraper(BaseScraper):
             raise StaleDataError(
                 f"JST day {target.jst_day} closed at {closed_at.isoformat()} but uma.moe "
                 f"last wrote circle {self.circle_id} at {newest.isoformat()} — "
-                f"the rollout hasn't reached this circle yet."
+                f"the rollout hasn't reached this circle yet.",
+                last_write=newest,
             )
 
     def _drop_ranks_if_period_mismatch(self, target: SlotTarget) -> None:

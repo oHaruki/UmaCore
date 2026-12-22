@@ -504,6 +504,11 @@ class AdminCommands(commands.Cog):
                 await interaction.followup.send("❌ Failed to scrape data after all retries")
                 return
 
+            # This posts today's report, so a scheduled one still waiting isn't needed
+            tasks_manager = getattr(self.bot, 'tasks_manager', None)
+            if tasks_manager and tasks_manager.scheduler.cancel(club_obj.club_id):
+                await Club.finish_report(club_obj.club_id)
+
             # Use the scraper's data date in case of previous-month fallback (e.g. Day 1)
             data_date = scraper.get_data_date()
             if data_date:

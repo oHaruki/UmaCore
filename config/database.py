@@ -503,6 +503,19 @@ class Database:
             END IF;
         END $$;
 
+        -- Set when a daily report is claimed, cleared once its data is saved.
+        -- Whatever is still set after a restart gets queued again.
+        ALTER TABLE clubs ADD COLUMN IF NOT EXISTS report_pending_since TIMESTAMPTZ;
+
+        -- Broken channels a club was already told about.
+        CREATE TABLE IF NOT EXISTS club_notices (
+            club_id     UUID        NOT NULL REFERENCES clubs(club_id) ON DELETE CASCADE,
+            kind        TEXT        NOT NULL,
+            channel_id  BIGINT      NOT NULL,
+            sent_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (club_id, kind, channel_id)
+        );
+
         -- Migration: Add transfer_channel_id column if it doesn't exist.
         -- Where new transfer requests are announced. NULL means no announcement —
         -- the queue is still readable with /transfer_queue and on the dashboard.

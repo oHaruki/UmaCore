@@ -2,7 +2,7 @@
 Club data model for multi-club support with circle_id validation
 """
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import date, datetime, time
 from typing import Optional, List
 from uuid import UUID
 import json
@@ -330,13 +330,28 @@ class Club:
         """
         row = await db.fetchrow(
             """
-            UPDATE clubs SET last_report_date = $2
+            UPDATE clubs SET last_report_date = $2, report_pending_since = NOW()
             WHERE club_id = $1 AND last_report_date IS DISTINCT FROM $2
             RETURNING club_id
             """,
             club_id, run_date,
         )
         return row is not None
+
+    @classmethod
+    async def finish_report(cls, club_id: UUID) -> None:
+        """The claimed run got its data, so a restart shouldn't start it again."""
+        await db.execute(
+            "UPDATE clubs SET report_pending_since = NULL WHERE club_id = $1", club_id)
+
+    @classmethod
+    async def get_unfinished_reports(cls, since: datetime) -> List['Club']:
+        """Active clubs whose report was claimed after ``since`` and never finished."""
+        rows = await db.fetch(
+            "SELECT club_id FROM clubs WHERE is_active = TRUE AND report_pending_since >= $1 "
+            "ORDER BY report_pending_since", since)
+        clubs = [await cls.get_by_id(r['club_id']) for r in rows]
+        return [c for c in clubs if c]
 
     async def set_live_board(self, channel_id: Optional[int]) -> None:
         """Enable the live board in a channel, or disable it with ``None``."""

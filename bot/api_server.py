@@ -21,6 +21,7 @@ from models.quota_requirement import QuotaSchedule
 from scrapers import UmaMoeAPIScraper, ChronoGenesisScraper
 from utils.rate_limiter import PRIORITY_INTERACTIVE
 from services import QuotaCalculator, BombManager, ScrapeContext
+from services.backfill import backfill_month
 from config.settings import USE_UMAMOE_API, BOT_API_SECRET
 
 logger = logging.getLogger(__name__)
@@ -53,91 +54,6 @@ async def _send_json(request: web.Request, data: dict, status: int = 200) -> web
     await resp.write(payload)
     await resp.write_eof()
     return resp
-
-
-async def _backfill_month(club: Club, scraped_data: dict, fetched_year: int, fetched_month: int) -> int:
-    """
-    Insert quota_history rows for every day in the scraped fans array
-    that doesn't already have a record.
-
-    Uma.moe returns daily_fans as a lifetime-converted monthly array where
-    fans[i] represents competition results for date(year, month, i).
-    join_day is the first index that has data (1-based), so we iterate
-    range(join_day, len(fans)) to cover all competition days up to current.
-    """
-    schedule = await QuotaSchedule.load(club.club_id)
-
-    async def calc_expected(join_date: date, data_date: date) -> int:
-        # Delegates rather than reimplementing: this used to have its own loop that
-        # did NOT skip the member's join day, so backfilled rows charged joiners one
-        # extra day of quota and showed them as behind on arrival.
-        return await QuotaCalculator.calculate_expected_fans(
-            club.club_id, join_date, data_date, club.quota_period, schedule=schedule
-        )
-
-    month_start = date(fetched_year, fetched_month, 1)
-    backfilled = 0
-
-    for trainer_id, member_data in scraped_data.items():
-        member_row = await db.fetchrow(
-            "SELECT member_id, join_date FROM members "
-            "WHERE club_id = $1 AND trainer_id = $2 AND is_active = TRUE",
-            club.club_id, trainer_id
-        )
-        if not member_row:
-            continue
-
-        member_id = member_row['member_id']
-        join_date_val: date = member_row['join_date']
-        join_day: int = member_data['join_day']
-        fans: list = member_data['fans']
-
-        existing = {
-            row['date']: row['deficit_surplus']
-            for row in await db.fetch(
-                "SELECT date, deficit_surplus FROM quota_history "
-                "WHERE member_id = $1 AND date >= $2",
-                member_id, month_start
-            )
-        }
-
-        consecutive_behind = 0
-
-        # ``max(1, ...)`` because join_day is JOINED_BEFORE_MONTH (0) for a
-        # member who predates the month, and index 0 is the previous month's
-        # baseline rather than a competition day of this one.
-        for i in range(max(1, join_day), len(fans)):
-            comp_fans = fans[i]
-            if comp_fans == 0:
-                consecutive_behind = 0
-                continue
-
-            comp_date = date(fetched_year, fetched_month, i)
-
-            if comp_date in existing:
-                consecutive_behind = (
-                    consecutive_behind + 1 if existing[comp_date] < 0 else 0
-                )
-                continue
-
-            expected = await calc_expected(join_date_val, comp_date)
-            deficit_surplus = comp_fans - expected
-            consecutive_behind = consecutive_behind + 1 if deficit_surplus < 0 else 0
-
-            await db.execute(
-                """
-                INSERT INTO quota_history
-                    (member_id, club_id, date, cumulative_fans, expected_fans,
-                     deficit_surplus, days_behind)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
-                ON CONFLICT (member_id, date) DO NOTHING
-                """,
-                member_id, club.club_id, comp_date,
-                comp_fans, expected, deficit_surplus, consecutive_behind
-            )
-            backfilled += 1
-
-    return backfilled
 
 
 async def handle_sync(request: web.Request) -> web.StreamResponse:
@@ -204,7 +120,7 @@ async def handle_sync(request: web.Request) -> web.StreamResponse:
                 fetched_year, fetched_month = get_period() if get_period else (None, None)
                 fetched_year = fetched_year or current_date.year
                 fetched_month = fetched_month or current_date.month
-                backfilled = await _backfill_month(club, scraped_data, fetched_year, fetched_month)
+                backfilled = await backfill_month(club, scraped_data, fetched_year, fetched_month)
 
                 if backfilled:
                     logger.info(f"Backfilled {backfilled} missing quota_history rows for {club.club_name}")
@@ -404,6 +320,25 @@ async def handle_guild_channels(request: web.Request) -> web.StreamResponse:
 
     channels.sort(key=lambda c: (c['category'] or '', c['position']))
     return await _send_json(request, {'channels': channels})
+
+
+async def handle_channel(request: web.Request) -> web.StreamResponse:
+    """Which server a channel is in, so the dashboard can check one before saving it."""
+    try:
+        channel_id = int(request.rel_url.query.get('channel_id', ''))
+    except ValueError:
+        return await _send_json(request, {'error': 'Invalid channel_id'}, status=400)
+
+    bot = request.app.get('bot')
+    if bot is None or not bot.is_ready():
+        return await _send_json(request, {'error': 'Bot unavailable'}, status=503)
+
+    channel = bot.get_channel(channel_id)
+    guild = getattr(channel, 'guild', None)
+    if guild is None:
+        return await _send_json(request, {'error': 'Channel not found'}, status=404)
+    return await _send_json(request, {'id': str(channel.id), 'name': channel.name,
+                                      'guild_id': str(guild.id)})
 
 
 async def handle_refresh_channel_names(request: web.Request) -> web.StreamResponse:
@@ -719,6 +654,7 @@ def create_app(bot=None) -> web.Application:
     app.router.add_post('/recalculate', handle_recalculate)
     app.router.add_get('/guild_roles', handle_guild_roles)
     app.router.add_get('/guild_channels', handle_guild_channels)
+    app.router.add_get('/channel', handle_channel)
     app.router.add_get('/channel_names/preview', handle_preview_channel_name)
     app.router.add_post('/channel_names/refresh', handle_refresh_channel_names)
     app.router.add_get('/embed_style', handle_embed_style)
